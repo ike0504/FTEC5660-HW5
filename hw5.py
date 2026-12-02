@@ -46,30 +46,468 @@ MAX_ROUNDS = 5      # improve() may rewrite the instructions at most this often
 MAX_CALLS = 1500    # model calls improve() may make (about US$0.40)
 WORKERS = 16        # questions answered at the same time
 
-# The analyst's first instructions. You may change them, but remember: we
-# grade on another desk, so do not write this desk's house style here.
+# The analyst's first instructions. Deliberately plain and desk-agnostic:
+# the loop discovers the house style from learn.json / check.json at run time.
 INITIAL_INSTRUCTIONS = (
-    "You are an analyst at an equity research desk. You answer questions "
-    "about a company's annual report. Use the table and the text."
+    "You are an analyst at an equity research desk. You answer short questions "
+    "about a company's annual report, using its table and its notes.\n"
+    "Find the exact row the question names, and read that row's values for the "
+    "years in the question. A figure in parentheses is negative. Amounts are in "
+    "the units stated in the table or its notes.\n"
+    "Do the arithmetic exactly and keep the sign of the result."
 )
 
-# The reply format is added after the instructions on every call.
+# The reply format is added after the instructions on every call. The model
+# returns the arithmetic it used; Python evaluates it with calc(), so a slip
+# in long division does not become a wrong number.
 ANSWER_FORMAT = """
-Reply with JSON only: {"answer": <a number>}
-Give amounts in the units of the table (no $ or commas) and percentages as a
-number (12.5 means 12.5%). Do not round to fewer than 4 decimals."""
+Reply with JSON only:
+{"formula": "<arithmetic using only numbers and + - * / ( ) **>",
+ "answer": <a number>}
+The formula must use the numbers of the table (no cell names) and must
+reproduce the answer. Give amounts in the units of the table (no $ or commas)
+and percentages as a number (12.5 means 12.5%). Do not round to fewer than 4
+decimals."""
+
+
+_FORMULA_CHARS = str.maketrans({"×": "*", "✕": "*", "·": "*", "÷": "/",
+                                "−": "-", "–": "-", "—": "-", "\u00a0": " "})
+
+
+def _eval_formula(formula: Any) -> float | None:
+    """Evaluate a formula the model wrote, or None if it is not arithmetic."""
+    if not isinstance(formula, str):
+        return None
+    text = formula.translate(_FORMULA_CHARS).replace("^", "**")
+    text = re.sub(r"[\s,$%]", "", text)
+    if not text:
+        return None
+    # calc() allows abs() and round(); strip those names, then insist that
+    # nothing but arithmetic is left (no cell names, no variables).
+    if not re.fullmatch(r"[0-9eE+\-*/().]+", re.sub(r"\b(?:abs|round)\b", "", text)):
+        return None
+    return calc(text)
 
 
 def answer(llm: Any, instructions: str, item: dict) -> float | None:
     """Answer ONE question with the given instructions; return a number.
 
-    ``item`` has "id", "report" (the table and the text) and "question".
-    This simple version makes one call. You may change it, e.g. ask for a
-    formula and compute it with calc(formula), the provided calculator.
+    Program-aided (PAL): the model reads the table and writes the formula, and
+    calc() does the arithmetic. One call per question. If the reply cannot be
+    parsed, one cheaper retry is made; the budget allows 5 calls per question.
     """
-    reply = ask(llm, instructions + "\n" + ANSWER_FORMAT,
-                item["report"] + "\n\nQUESTION: " + item["question"])
-    return to_float(parse_json(reply).get("answer"))
+    user = item["report"] + "\n\nQUESTION: " + item["question"]
+    reply = ask(llm, instructions + "\n" + ANSWER_FORMAT, user)
+    value = _value_from_reply(reply)
+    if value is None:
+        # One patient retry: a rate-limited call returns an empty reply, and a
+        # rare malformed JSON reply is worth a second, shorter attempt.
+        time.sleep(0.5 + random.random())
+        retry = ("Reply with JSON only: {\"answer\": <a number>}. "
+                 "Give the exact number without rounding.")
+        value = _value_from_reply(ask(llm, instructions + "\n" + retry, user))
+    return value
+
+
+def _value_from_reply(reply: Any) -> float | None:
+    data = parse_json(reply or "")
+    if not data:
+        return None
+    exact = _eval_formula(data.get("formula"))
+    stated = to_float(data.get("answer"))
+    if exact is None:
+        return stated
+    if stated is not None and not re.search(r"[+\-*/]", str(data.get("formula"))):
+        return stated          # a bare number in "formula" carries no arithmetic
+    return exact
+
+
+# ---------------------------------------------------------------------------
+# Helpers for the loop (all above the graded line).
+# ---------------------------------------------------------------------------
+
+KEEP_MARGIN = 1.0          # a rewrite must beat the incumbent by this much (%)
+PROBE_PER_KIND = 10        # learn questions used per question kind in the probe
+MAX_INSTRUCTION_CHARS = 3500
+
+_KINDS = ("change", "growth", "share", "by how much", "average", "ratio")
+
+_CAND_LABELS = {
+    "amount": "signed amount difference, X_later - X_earlier",
+    "amount_abs": "absolute amount difference, |X_later - X_earlier|",
+    "pct": "percentage change, (X_later - X_earlier) / |X_earlier| * 100",
+    "pct_abs": "absolute percentage change",
+    "avg_annual_pct": "total percentage change divided by the number of years",
+    "cagr_pct": "compound annual growth rate, (X_later/X_earlier)^(1/n) - 1",
+    "cagr_pct_abs": "absolute compound annual growth rate",
+    "pp": "change in the share, in percentage points",
+    "pp_abs": "absolute change in the share, in percentage points",
+    "rel_pct": "relative change of the share, in percent",
+    "share_pct_y2": "the share in the later year, in percent",
+    "mean": "simple average of the two years' values",
+    "ratio": "plain multiple, X / Y in the year asked",
+    "ratio_pct": "the multiple expressed in percent",
+}
+
+# Preferred order per kind: earlier entries win ties.
+_CAND_ORDER = {
+    "change": ["pct", "amount", "pct_abs", "amount_abs"],
+    "growth": ["cagr_pct", "avg_annual_pct", "pct", "amount", "cagr_pct_abs",
+               "pct_abs", "amount_abs"],
+    "share": ["pp", "rel_pct", "pp_abs", "share_pct_y2"],
+    "by how much": ["amount", "pct", "amount_abs", "pct_abs"],
+    "average": ["mean"],
+    "ratio": ["ratio", "ratio_pct"],
+}
+
+_FORMULA_WORDS = {
+    "amount": "X_later - X_earlier (a signed amount, in the table's units)",
+    "amount_abs": "abs(X_later - X_earlier)",
+    "pct": "(X_later - X_earlier) / abs(X_earlier) * 100",
+    "pct_abs": "abs((X_later - X_earlier) / abs(X_earlier) * 100)",
+    "avg_annual_pct": "((X_later - X_earlier) / abs(X_earlier) * 100) / n, "
+                      "where n is the number of years between the two years",
+    "cagr_pct": "((X_later / X_earlier) ** (1 / n) - 1) * 100, where n is the "
+                "number of years between the two years",
+    "cagr_pct_abs": "abs(((X_later / X_earlier) ** (1 / n) - 1) * 100)",
+    "pp": "(X_later / Y_later - X_earlier / Y_earlier) * 100, i.e. the two "
+          "shares differ by this many percentage points",
+    "pp_abs": "abs((X_later / Y_later - X_earlier / Y_earlier) * 100)",
+    "rel_pct": "((X_later / Y_later) / (X_earlier / Y_earlier) - 1) * 100, i.e. "
+               "the relative growth of the share itself",
+    "share_pct_y2": "X_later / Y_later * 100, the share in the later year",
+    "mean": "(X_earlier + X_later) / 2",
+    "ratio": "X / Y in the year the question asks about (a plain multiple)",
+    "ratio_pct": "X / Y in the year asked, multiplied by 100",
+}
+
+
+def _kind(question: str) -> str:
+    """The question kind, from its wording only (the wording is the same for
+    every desk, so this is not a house style)."""
+    q = (question or "").lower()
+    if "as a share of" in q:
+        return "share"
+    if q.startswith("what was the change"):
+        return "change"
+    if q.startswith("what was the growth"):
+        return "growth"
+    if q.startswith("by how much"):
+        return "by how much"
+    if q.startswith("what was the average"):
+        return "average"
+    if q.startswith("what was the ratio"):
+        return "ratio"
+    return "change"
+
+
+def _stratified(items: list[dict], per_kind: int) -> list[dict]:
+    """A small sample with a few questions of every kind (seeded, stable)."""
+    groups: dict[str, list[dict]] = {}
+    for item in items:
+        groups.setdefault(_kind(item["question"]), []).append(item)
+    rng = random.Random(7)
+    sample: list[dict] = []
+    for kind in sorted(groups):
+        bucket = list(groups[kind])
+        rng.shuffle(bucket)
+        sample.extend(bucket[:per_kind])
+    return sample
+
+
+_PROBE_FORMAT = """Reply with JSON only:
+{"x1": <value of the row the question asks about, EARLIER year>,
+ "x2": <value of that row, LATER year>,
+ "y1": <value of the row named after "of"/"to", EARLIER year, else null>,
+ "y2": <value of that row, LATER year, else null>,
+ "n": <number of years between the two years>}
+Rules: use the units of the table; a figure in parentheses is negative
+((1,234) is -1234); write numbers, never strings. For a question about a single
+year put that year's value in x2 (and y2) and 0 in n. For a question about two
+years ("the average over 2018 and 2019") use both. n is 1 for 2018 to 2019 and
+2 for 2017 to 2019."""
+
+
+def _read_components(llm: Any, item: dict) -> dict | None:
+    """One call: the numbers this question needs, as read from the table."""
+    reply = ask(llm, "You extract numbers from annual-report tables. "
+                     "You reply with JSON only.",
+                item["report"] + "\n\nQUESTION: " + item["question"]
+                + "\n\n" + _PROBE_FORMAT)
+    data = parse_json(reply or "")
+    out = {}
+    for key in ("x1", "x2", "y1", "y2", "n"):
+        value = to_float(data.get(key))
+        out[key] = value
+    if out["x2"] is None and out["x1"] is None:
+        return None
+    if out["x1"] is None:
+        out["x1"] = out["x2"]
+    if out["x2"] is None:
+        out["x2"] = out["x1"]
+    if not out["n"]:
+        out["n"] = 1.0
+    return out
+
+
+def _readings(kind: str, c: dict) -> dict[str, float]:
+    """Every sensible reading of one question, computed exactly in Python."""
+    x1, x2, y1, y2, n = c["x1"], c["x2"], c["y1"], c["y2"], c["n"] or 1.0
+    out: dict[str, float] = {}
+
+    def put(name: str, value: float | None) -> None:
+        if value is None:
+            return
+        if isinstance(value, float) and (value != value or value in (float("inf"),
+                                                                    float("-inf"))):
+            return
+        out[name] = float(value)
+
+    diff = None if x1 is None or x2 is None else x2 - x1
+    pct = None
+    if diff is not None and x1:
+        pct = diff / abs(x1) * 100
+
+    if kind in ("change", "by how much", "growth"):
+        put("amount", diff)
+        put("amount_abs", None if diff is None else abs(diff))
+        put("pct", pct)
+        put("pct_abs", None if pct is None else abs(pct))
+
+    if kind == "growth":
+        put("avg_annual_pct", None if pct is None else pct / n)
+        if x1 and x2 and x1 > 0 and x2 > 0 and n:
+            cagr = ((x2 / x1) ** (1.0 / n) - 1) * 100
+            put("cagr_pct", cagr)
+            put("cagr_pct_abs", abs(cagr))
+
+    if kind == "share":
+        if y1 and y2:
+            s1, s2 = x1 / y1, x2 / y2
+            put("pp", (s2 - s1) * 100)
+            put("pp_abs", abs((s2 - s1) * 100))
+            if s1:
+                put("rel_pct", (s2 / s1 - 1) * 100)
+            put("share_pct_y2", s2 * 100)
+
+    if kind == "average":
+        put("mean", (x1 + x2) / 2)
+
+    if kind == "ratio":
+        if y2:
+            put("ratio", x2 / y2)
+            put("ratio_pct", x2 / y2 * 100)
+        elif y1:
+            put("ratio", x1 / y1)
+            put("ratio_pct", x1 / y1 * 100)
+
+    return out
+
+
+def _discover_style(llm: Any, learn: list[dict],
+                    per_kind: int = PROBE_PER_KIND
+                    ) -> tuple[dict[str, str], str]:
+    """Learn, per question kind, which reading the desk's own answers support.
+
+    The model only reads numbers off the table; every candidate reading is
+    computed here with exact arithmetic and matched against the desk's answer.
+    Returns ({kind: reading name}, evidence text for the optimizer).
+    """
+    sample = _stratified(learn, per_kind)
+    readings: list[tuple[str, dict[str, float], float]] = []
+    for item in sample:
+        if llm.calls() >= MAX_CALLS - 400:      # keep room for the rounds
+            break
+        comps = _read_components(llm, item)
+        if not comps:
+            continue
+        kind = _kind(item["question"])
+        readings.append((kind, _readings(kind, comps), float(item["answer"])))
+
+    style: dict[str, str] = {}
+    lines = ["NUMERICAL EVIDENCE — for every question kind, how often each "
+             "reading of the same table matches the desk's own number "
+             "(learn.json, up to %d questions per kind):" % per_kind]
+    for kind in _KINDS:
+        rows = [(r, a) for k, r, a in readings if k == kind]
+        if not rows:
+            continue
+        table = []
+        best_name, best_hits, best_seen = "", -1.0, 0
+        for name in _CAND_ORDER.get(kind, []):
+            vals = [(r[name], a) for r, a in rows if name in r]
+            if not vals:
+                continue
+            hits = sum(is_correct(v, a) for v, a in vals) / len(vals)
+            table.append(f"{name} {sum(is_correct(v, a) for v, a in vals)}/{len(vals)}")
+            if hits > best_hits:
+                best_name, best_hits, best_seen = name, hits, len(vals)
+        if best_name and best_hits >= 0.7 and best_seen >= 3:
+            style[kind] = best_name
+            verdict = f"-> the desk uses {best_name} ({_CAND_LABELS[best_name]})"
+        elif best_name:
+            verdict = (f"-> unclear (best {best_name} matches only "
+                       f"{best_hits:.0%}); do not lock this kind down")
+        else:
+            verdict = "-> no reading could be computed"
+        lines.append(f"- {kind}: " + "; ".join(table) + "  " + verdict)
+    return style, "\n".join(lines)
+
+
+def _style_instructions(style: dict[str, str]) -> str:
+    """Turn the learned style into the instruction sheet the analyst follows."""
+    head = (
+        "You are an analyst at an equity research desk. You answer short "
+        "questions about a company's annual report using its table and its notes. "
+        "Every answer is ONE number.\n"
+        "HOUSE STYLE — learned from the desk's own past answers. Follow it "
+        "exactly; it overrides your own reading of the question's wording."
+    )
+    body = []
+    slots = [
+        ("change", '"What was the change in X from Y1 to Y2?"'),
+        ("by how much", '"By how much did X increase/decrease from Y1 to Y2?"'),
+        ("growth", '"What was the growth in X from Y1 to Y2?" (Y2 - Y1 = n years)'),
+        ("share", '"How did X as a share of Y change from Y1 to Y2?"'),
+        ("average", '"What was the average X over Y1 and Y2?"'),
+        ("ratio", '"What was the ratio of X to Y in year Y?"'),
+    ]
+    n = 0
+    for kind, label in slots:
+        name = style.get(kind)
+        if not name:
+            continue
+        n += 1
+        body.append(f"{n}. {label} -> report {_FORMULA_WORDS[name]}.")
+    fallback = (
+        f"{n + 1}. Any other wording: take the most literal reading of the "
+        "question and work only from the named row."
+    )
+    tail = (
+        "\nRULES\n"
+        "- Amounts in the units of the table, no $ and no thousands separators.\n"
+        "- Percentages as a number: 12.5 means 12.5%.\n"
+        "- Never round, and never round intermediate results: keep at least 4 "
+        "decimals.\n"
+        "- Keep the sign: a decrease is negative unless the rule above takes an "
+        "absolute value. A figure in parentheses is negative.\n"
+        "- If a base is negative, divide by its absolute value.\n"
+        "- If the table's row is not the one named, use the notes to find it."
+    )
+    return head + "\n" + "\n".join(body + [fallback]) + tail
+
+
+def _kind_table(*row_sets: list[dict]) -> str:
+    """Accuracy per question kind, as text for the optimizer."""
+    total: dict[str, list[int]] = {}
+    for rows in row_sets:
+        for row in rows or []:
+            kind = _kind(row["question"])
+            acc = total.setdefault(kind, [0, 0])
+            acc[0] += int(row["correct"])
+            acc[1] += 1
+    parts = [f"{k} {v[0]}/{v[1]}" for k, v in sorted(total.items(),
+                                                     key=lambda kv: kv[1][0] / max(kv[1][1], 1))]
+    return "; ".join(parts)
+
+
+def _mistake_text(row: dict, max_report: int = 1100) -> str:
+    report = (row["report"] or "")[:max_report]
+    return (f"--- {row['id']} [{_kind(row['question'])}]\n{report}\n\n"
+            f"QUESTION: {row['question']}\n"
+            f"ANALYST ANSWERED: {row['model_answer']}\n"
+            f"DESK ANSWER: {row['correct_answer']}")
+
+
+def _pick_mistakes(wrong: list[dict], limit: int = 8) -> list[str]:
+    """Mistakes of different kinds, taken in turn, worst kind first."""
+    by_kind: dict[str, list[dict]] = {}
+    for row in wrong:
+        by_kind.setdefault(_kind(row["question"]), []).append(row)
+    order = sorted(by_kind, key=lambda k: len(by_kind[k]), reverse=True)
+    chosen: list[dict] = []
+    depth = 0
+    while len(chosen) < limit and any(len(v) > depth for v in by_kind.values()):
+        for kind in order:
+            if len(chosen) >= limit:
+                break
+            if len(by_kind[kind]) > depth:
+                chosen.append(by_kind[kind][depth])
+        depth += 1
+    return [_mistake_text(row) for row in chosen]
+
+
+OPT_SYSTEM = (
+    "You are a senior analyst who maintains the instruction sheet used by an "
+    "equity-research desk's question-answering assistant. You never see the desk "
+    "itself: you infer its house style only from worked examples carrying the "
+    "desk's official numbers. You reply with JSON only."
+)
+
+
+def _optimizer_prompt(best: str, evidence: str, kind_acc: str,
+                      mistakes: list[str], variant: int) -> str:
+    parts = [
+        "An equity-research desk answers short questions about annual-report "
+        "tables. Every answer is ONE number: an amount in the table's units, or a "
+        "percentage written as a number (12.5 means 12.5%). The desk's house "
+        "style is not written down: whether 'the change' is an amount or a "
+        "percentage, whether a multi-year 'growth' is a total, an average per "
+        "year or a compound annual rate, whether a share is quoted in percentage "
+        "points or as a relative change, and whether values keep their sign.",
+        "\nCURRENT INSTRUCTIONS:\n" + best,
+    ]
+    if evidence:
+        parts.append("\n" + evidence)
+    if kind_acc:
+        parts.append("\nACCURACY OF THE CURRENT VERSION on held-out check "
+                     "questions (by kind):\n" + kind_acc)
+    if mistakes:
+        parts.append("\nMISTAKES ON LAST QUARTER'S QUESTIONS — the desk's number "
+                     "is the truth:\n\n" + "\n\n".join(mistakes))
+    parts.append(
+        "\nYOUR TASK\n"
+        "Diagnose why the current instructions still fail, then write a better "
+        "instruction sheet for the analyst.\n"
+        "- Give one general rule per question kind, with the arithmetic in words: "
+        "'change in X from Y1 to Y2 = (X_Y2 - X_Y1) / |X_Y1| * 100'.\n"
+        "- Never write a rule about one company, one table or one question.\n"
+        "- Do not round: answers keep at least 4 decimals. Never add a rounding "
+        "rule; rounding has cost this desk many correct answers.\n"
+        "- Keep the sign of the result, treat (123) as -123, and use |base| when "
+        "the base is negative.\n"
+        "- Keep what already works and change only what the evidence contradicts.\n"
+        "- At most 2200 characters, plain text, no markdown fences, no preamble.\n"
+        'Reply with JSON only: {"diagnosis": "<three sentences>", '
+        '"instructions": "<the new instruction sheet>"}')
+    if variant:
+        parts.append("\nThis is alternative #%d: state the same rules in a "
+                     "simpler, shorter form." % (variant + 1))
+    return "\n".join(parts)
+
+
+def _clean_instructions(text: str) -> str:
+    """The instruction sheet out of the optimizer's reply; '' if unusable."""
+    if not text:
+        return ""
+    data = parse_json(text)
+    candidate = data.get("instructions") if isinstance(data, dict) else None
+    if not isinstance(candidate, str) or len(candidate.strip()) < 80:
+        candidate = re.sub(r"```[a-zA-Z]*", "", str(text)).strip()
+    candidate = (candidate or "").strip()
+    if len(candidate) < 80 or len(candidate) > MAX_INSTRUCTION_CHARS:
+        return ""
+    # The handout warns that a rewrite asking for rounding costs answers. Reject
+    # such a rule sentence by sentence, so "never round, keep 4 decimals" passes.
+    for sentence in re.split(r"(?<=[.!?])\s+|\n", candidate):
+        low = sentence.lower()
+        if "round" not in low:
+            continue
+        if re.search(r"\b(never|not|no|avoid|without|don't|do not)\b", low):
+            continue
+        if re.search(r"(decimal|integer|whole number|nearest)", low):
+            return ""
+    return candidate
 
 
 def improve(llm: Any, llm_creative: Any, learn: list[dict], check: list[dict],
@@ -98,7 +536,76 @@ def improve(llm: Any, llm_creative: Any, learn: list[dict], check: list[dict],
     """
     ### YOUR CODE HERE
     history: list[dict] = []
-    return INITIAL_INSTRUCTIONS, history
+    budget = MAX_CALLS - 80                      # never touch the call limit
+
+    def left() -> int:
+        return budget - llm.calls()
+
+    # Round 0 — work out the house style numerically from learn.json, then
+    # score that first version on the held-out check questions.
+    style, evidence = _discover_style(llm, learn)
+    best = _style_instructions(style) if style else INITIAL_INSTRUCTIONS
+    if left() < len(check) + 20:
+        return best, history
+    best_check, best_rows = score(llm, best, check)
+    history.append({"round": 0, "check_score": round(best_check, 1),
+                    "kept": False, "instructions": best})
+
+    learn_sample = _stratified(learn, 8)         # mistakes, a few of each kind
+    stalls = 0
+    for round_no in range(1, max(0, min(max_rounds, MAX_ROUNDS)) + 1):
+        need = len(learn_sample) + 1 + len(check)
+        if left() < need + 20:
+            break
+        learn_acc, learn_rows = score(llm, best, learn_sample)
+        wrong = [row for row in learn_rows if not row["correct"]]
+        kind_acc = _kind_table(learn_rows, best_rows)
+        mistakes = _pick_mistakes(wrong, limit=8)
+
+        # Sampling two candidates per round is worth it while the budget lasts.
+        candidates: list[str] = []
+        n_candidates = 2 if left() > need + len(check) + 30 else 1
+        for variant in range(n_candidates):
+            reply = ask(llm_creative, OPT_SYSTEM,
+                        _optimizer_prompt(best, evidence, kind_acc, mistakes, variant))
+            candidate = _clean_instructions(reply)
+            if candidate and candidate != best and candidate not in candidates:
+                candidates.append(candidate)
+
+        if not candidates:
+            history.append({"round": round_no,
+                            "learn_score": round(learn_acc, 1),
+                            "check_score": round(best_check, 1), "kept": False,
+                            "instructions": best})
+            stalls += 1
+            if stalls >= 2 or best_check >= 97.0:
+                break
+            continue
+
+        tested: list[tuple[float, str, list[dict]]] = []
+        for candidate in candidates:
+            if left() < len(check):
+                break
+            accuracy, rows = score(llm, candidate, check)
+            tested.append((accuracy, candidate, rows))
+        if not tested:
+            break
+
+        accuracy, candidate, rows = max(tested, key=lambda t: t[0])
+        kept = accuracy > best_check + KEEP_MARGIN
+        if kept:
+            best, best_check, best_rows = candidate, accuracy, rows
+            stalls = 0
+        else:
+            stalls += 1
+        history.append({"round": round_no,
+                        "learn_score": round(learn_acc, 1),
+                        "check_score": round(accuracy, 1), "kept": kept,
+                        "instructions": candidate})
+        if best_check >= 97.0 or stalls >= 2:
+            break
+
+    return best, history
 
 
 # Everything below is provided. No edits are needed.
