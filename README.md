@@ -183,10 +183,10 @@ recomputed by hand:
 
 | Kind | Learned rule | Check |
 | --- | --- | --- |
-| change | percentage: `(X₂ − X₁) / |X₁| × 100`, signed | L008: (27,288 − 30,938)/30,938 = **−11.7978** ✓ |
+| change | percentage: `(X₂ − X₁) / abs(X₁) × 100`, signed | L008: (27,288 − 30,938)/30,938 = **−11.7978** ✓ |
 | growth | compound annual rate over n years: `((X₂/X₁)^(1/n) − 1) × 100` | L002: (36,146/14,448)^½ − 1 = **58.1708** ✓ |
 | share | change in **percentage points**, not relative change | L009: 224.2/711.7 − 138.4/476.2 = **2.4386** ✓ |
-| by how much | **absolute** amount: `|X₂ − X₁|` | L001: |7,555 − 6,456| = **1,099** ✓ |
+| by how much | **absolute** amount: `abs(X₂ − X₁)` | L001: 7,555 − 6,456 = **1,099** ✓ |
 | average | mean of the two years | L005: (791.8 + 896.9)/2 = **844.35** ✓ |
 | ratio | plain multiple `X/Y` in the year asked, not a percentage | L018: 1.5/6.2 = **0.2419** ✓ |
 
@@ -195,7 +195,7 @@ Two of these are worth flagging.
 *The sign convention is not uniform.* Harbour keeps the sign for `change` and `growth` (L008
 −11.7978, L015 −37.5311) but reports `by how much ... decrease` as a **magnitude**: all 16
 "decrease" questions across learn, check and test carry positive desk answers (0.02, 89, 1,664,
-93,149 …). So `abs()` in rule 4 is right for this desk and would be wrong for a desk that signs
+93,149 …). So `abs()` in rule 2 is right for this desk and would be wrong for a desk that signs
 its declines — it is a learned choice, not a general law, and the probe only adopts it where the
 desk's own numbers support it.
 
